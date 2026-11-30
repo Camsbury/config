@@ -37,6 +37,12 @@
 # notifications pop on unlock. Restored via an EXIT trap so a crashed locker
 # never strands dunst paused.
 #
+# While locked, the lock script also holds the X DPMS timeouts at
+# `blankAfter` (the i3lock man page's DPMS wrapper), so any lock, idle or
+# manual, blanks after that much idle with no xidlehook gate in the way, and
+# a stray input that wakes a locked panel re-blanks it just as soon. The
+# same EXIT trap restores the running chain's timeouts on unlock.
+#
 # idle-trace (scripts/idle-trace.py) logs, every 5 s, what the chain above
 # reads: the idle counter, screensaver and DPMS state, xidlehook's gates,
 # the lock, and raw input per device. It keeps about a day of files under
@@ -70,6 +76,11 @@ let
   yellow = palette.yellow; # backspace highlight
   violet = palette.violet; # separators
 
+  # Seconds of idle before a locked screen blanks. Both idle chains blank
+  # this long after their lock, and the lock script holds the X DPMS
+  # timeouts at this value while the locker is up.
+  blankAfter = 300;
+
   # The locker command. Adapted from xss-lock's shipped
   # transfer-sleep-lock-i3lock.sh: with a sleep-lock fd we run i3lock-color in
   # its forking mode (no -n), close the fd once it has grabbed the screen to
@@ -81,16 +92,35 @@ let
     pkill="${pkgs.procps}/bin/pkill"
     sleep="${pkgs.coreutils}/bin/sleep"
     dunstctl="${pkgs.dunst}/bin/dunstctl"
+    xset="${pkgs.xset}/bin/xset"
+    awk="${pkgs.gawk}/bin/awk"
 
     # Pause dunst for the whole locked span so no notification content paints on
     # the lock screen. Paused notifications queue and pop on unlock (and stay in
-    # history); nothing is lost. The EXIT trap restores dunst however we leave
-    # (normal exit, or TERM/INT from xss-lock), so a crashed locker can't strand
-    # dunst paused. EXIT is a different trap slot from the per-branch TERM/INT
-    # traps below, so the two coexist. `|| true` keeps a dunst/D-Bus hiccup from
-    # aborting the locker under `set -u`/pipefail-free but defensive anyway.
+    # history); nothing is lost. `|| true` keeps a dunst/D-Bus hiccup from
+    # aborting the locker.
+    #
+    # Hold the X DPMS timeouts at `blankAfter` while locked: the i3lock man
+    # page's DPMS wrapper. Any input wakes the panel, even a stray mouse
+    # twitch, and the X server re-blanks it after this many idle seconds
+    # instead of the chain's longer unlocked fallback. The saved timeouts
+    # are whatever the running chain set, so the restore suits either chain.
+    #
+    # The EXIT trap undoes both however we leave (normal exit, or TERM/INT
+    # from xss-lock), so a crashed locker strands neither. EXIT is a
+    # different trap slot from the per-branch TERM/INT traps below.
+    dpms_saved=$("$xset" q | "$awk" '/Standby:/ {print $2, $4, $6}')
+    restore() {
+      "$dunstctl" set-paused false || true
+      if [[ -n $dpms_saved ]]; then
+        # shellcheck disable=SC2086 # three separate timeout words
+        "$xset" dpms $dpms_saved || true
+      fi
+    }
+    trap restore EXIT
     "$dunstctl" set-paused true || true
-    trap '"$dunstctl" set-paused false || true' EXIT
+    "$xset" +dpms dpms ${toString blankAfter} ${toString blankAfter} \
+      ${toString blankAfter} || true
 
     opts=(
       --image=${wallpaper} --fill --color=${bg}ff
@@ -237,7 +267,7 @@ in
     mkIdleChain {
       description = "Idle screen locker (xidlehook -> loginctl lock-session)";
       lockAfter = 300;
-      blankAfter = 300;
+      inherit blankAfter;
     }
     // {
       wantedBy = [ "graphical-session.target" ];
@@ -271,7 +301,7 @@ in
     mkIdleChain {
       description = "Idle screen locker, caffeinated (lock after an hour)";
       lockAfter = 3600;
-      blankAfter = 300;
+      inherit blankAfter;
     }
     // {
       conflicts = [ "xidlehook.service" ];
